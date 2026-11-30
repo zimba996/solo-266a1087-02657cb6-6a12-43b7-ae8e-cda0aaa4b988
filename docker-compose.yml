@@ -1,0 +1,37 @@
+services:
+  coordinator:
+    build: .
+    image: gateway-shuffle-drill:latest
+    environment:
+      ROLE: coordinator
+      MAP_NODES: >-
+        mapnode1:http://mapnode1:8000,
+        mapnode2:http://mapnode2:8000,
+        mapnode3:http://mapnode3:8000
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mapnode1
+      - mapnode2
+      - mapnode3
+
+  mapnode1:
+    image: gateway-shuffle-drill:latest
+    build: .
+    environment:
+      ROLE: mapnode
+      NODE_ID: mapnode1
+
+  mapnode2:
+    image: gateway-shuffle-drill:latest
+    build: .
+    environment:
+      ROLE: mapnode
+      NODE_ID: mapnode2
+
+  mapnode3:
+    image: gateway-shuffle-drill:latest
+    build: .
+    environment:
+      ROLE: mapnode
+      NODE_ID: mapnode3
