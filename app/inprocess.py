@@ -30,6 +30,7 @@ def build_inprocess_app(node_ids: Optional[List[str]] = None) -> FastAPI:
     )
     app.state.coordinator = coord
     app.state.nodes = nodes
+    app.include_router(coordinator_api.root_router)
     app.include_router(coordinator_api.router)
     _register_error_handlers(app)
     return app

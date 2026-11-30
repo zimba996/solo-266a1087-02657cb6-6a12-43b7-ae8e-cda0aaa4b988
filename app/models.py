@@ -123,8 +123,40 @@ class ShardEnvelope(BaseModel):
     slice_id: str
     partition: int
     attempt: int
-    # site -> 请求数（该切片在该分区上的局部计数）
+    # site -> 请求数（该切片在该分区上的局部计数)
     counts: Dict[str, int]
+
+
+class BatchShardRef(BaseModel):
+    """批量取片请求中的单个分片坐标。"""
+
+    job_id: str
+    slice_id: str
+    attempt: int
+    partition: int
+
+
+class BatchShardRequest(BaseModel):
+    """Map 节点批量取片请求：一次调用带上该节点需要交付的全部分片坐标。"""
+
+    refs: List[BatchShardRef] = Field(..., min_length=1)
+
+
+class BatchShardResult(BaseModel):
+    """批量取片中单个分片的结果：单项失败不影响同批其他分片。"""
+
+    ref: BatchShardRef
+    ok: bool
+    envelope: Optional[ShardEnvelope] = None
+    error: Optional[str] = None
+    message: Optional[str] = None
+
+
+class BatchShardResponse(BaseModel):
+    """Map 节点批量取片响应：可读分片照常返回，未提交/已作废的单项报错。"""
+
+    node_id: str
+    results: List[BatchShardResult]
 
 
 # ---------------------------------------------------------------------------

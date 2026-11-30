@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 
 from ..models import (
+    BatchShardRequest,
     FaultRequest,
     MapAttemptRequest,
     AssignSliceRequest,
@@ -66,3 +67,9 @@ def internal_fetch(job_id: str, slice_id: str, attempt: int, partition: int,
                    request: Request):
     env = _node(request).fetch_shard(job_id, slice_id, attempt, partition)
     return env.model_dump()
+
+
+@router.post("/internal/shards/batch")
+def internal_fetch_batch(body: BatchShardRequest, request: Request):
+    """批量取片：同批中未提交/已作废的分片单项报错，其余照常返回。"""
+    return _node(request).fetch_shards(body).model_dump()

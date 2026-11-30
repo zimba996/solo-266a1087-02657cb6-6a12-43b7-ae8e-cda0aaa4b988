@@ -15,13 +15,16 @@ from __future__ import annotations
 import threading
 from typing import Dict, List, Tuple
 
-from .errors import Conflict, Gone, NotFound, ServiceUnavailable
+from .errors import ApiError, Conflict, Gone, NotFound, ServiceUnavailable
 from .models import (
     ATTEMPT_COMMITTED,
     ATTEMPT_INVALID,
     ATTEMPT_MAPPED,
     ATTEMPT_PENDING,
     AssignSliceRequest,
+    BatchShardRequest,
+    BatchShardResponse,
+    BatchShardResult,
     LogRecord,
     ShardEnvelope,
     partition_for_site,
@@ -192,6 +195,35 @@ class MapNodeService:
                 attempt=attempt,
                 counts=dict(counts),
             )
+
+    def fetch_shards(self, req: BatchShardRequest) -> BatchShardResponse:
+        """批量取片：每个分片独立判定，单项失败不影响同批其他分片。
+
+        未提交（pending/mapped）返回 409 语义的单项错误，已作废（invalid）
+        返回 410 语义的单项错误，未分配返回 404 语义的单项错误；
+        其余已提交分片照常返回。
+        """
+        with self._lock:
+            self._require_online()
+            results: List[BatchShardResult] = []
+            for ref in req.refs:
+                try:
+                    env = self.fetch_shard(
+                        ref.job_id, ref.slice_id, ref.attempt, ref.partition
+                    )
+                    results.append(
+                        BatchShardResult(ref=ref, ok=True, envelope=env)
+                    )
+                except ApiError as exc:
+                    results.append(
+                        BatchShardResult(
+                            ref=ref,
+                            ok=False,
+                            error=type(exc).__name__,
+                            message=str(exc),
+                        )
+                    )
+            return BatchShardResponse(node_id=self.node_id, results=results)
 
     def set_online(self, online: bool) -> dict:
         with self._lock:

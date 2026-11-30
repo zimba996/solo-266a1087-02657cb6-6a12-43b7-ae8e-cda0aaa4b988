@@ -48,13 +48,15 @@ def create_coordinator_app(
     base_urls: dict[str, str] | None = None,
 ) -> FastAPI:
     base_urls = base_urls or _node_urls_from_env()
-    gateway = HttpGateway(base_urls)
+    timeout = float(os.environ.get("GATEWAY_TIMEOUT", "5"))
+    gateway = HttpGateway(base_urls, timeout=timeout)
     coord = CoordinatorService(gateway, list(base_urls.keys()))
     app = FastAPI(
         title="Gateway Log Shuffle Coordinator",
         description="归并端：作业编排、分片清单、掉线恢复与按站点汇总",
     )
     app.state.coordinator = coord
+    app.include_router(coordinator_api.root_router)
     app.include_router(coordinator_api.router)
     _register_error_handlers(app)
     return app

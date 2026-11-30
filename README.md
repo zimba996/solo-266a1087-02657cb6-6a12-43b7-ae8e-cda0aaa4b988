@@ -25,6 +25,12 @@ HTTP 部署完全一致，方便本地测试与演示。
 6. **同片重报只计一次**：已发布槽位重复拉取返回 `deduplicated=true`，计数不翻倍。
 7. **分区查询**：已齐片分区照常返回按站点合并的汇总；未齐分区如实列出缺失分片；`pending-recompute` 列出待补算分片。
 8. **站点分区稳定**：`partition = md5(site) mod N`，同一站点的日志永远落入同一分区。
+9. **批量取片（pull-all）**：归并端只请求受理时仍缺的 Shuffle 分片，按当前供片
+   节点分组，**一次 `/pull-all` 对每个供片节点最多发一次批量取片请求**；各节点
+   请求并发执行且 I/O 期间不持锁，慢节点未回包时其他节点先返回的分片立即可见。
+   同批中未提交/已作废的分片单项报错，其余可读分片照常返回；归并端逐片核对当前
+   供片节点与尝试号，两者都匹配的缺片才计入汇总，旧分片单项拒收不影响其他匹配项。
+   节点超时留下的缺片保留为缺失，可在下次 `/pull-all` 继续拉取；响应沿用逐片格式。
 
 ## 目录结构
 
@@ -38,9 +44,9 @@ app/
   routers/           # FastAPI 路由
   main.py            # 角色应用工厂（docker 镜像入口）
   inprocess.py       # 单进程装配（测试/无 docker 演练）
-tests/               # pytest 端到端测试（12 个）
+tests/               # pytest 端到端测试（22 个）
 demo/drill.py        # 完整恢复演练剧本
-docker-compose.yml   # coordinator + 3 个 mapnode
+docker-compose.yml   # coordinator + 3 个 mapnode（带健康检查与启动依赖）
 ```
 
 ## 方式一：Docker Compose 启动
@@ -52,6 +58,11 @@ open http://localhost:8000/docs
 # 对接真实 HTTP 服务跑演练剧本
 python demo/drill.py --base-url http://localhost:8000
 ```
+
+compose 为每个 Map 节点配置了 `/health` 健康检查，coordinator 通过
+`service_healthy` 条件等待三个节点就绪后再启动；批量取片的 HTTP 超时由
+coordinator 的 `GATEWAY_TIMEOUT`（秒，默认 5）控制，超时节点的缺片保留为
+缺失，可在下次 `/pull-all` 继续拉取。
 
 停止：`docker compose down`
 
@@ -80,7 +91,7 @@ pytest -q
 | POST | `/jobs/{id}/map` | 触发 Map 计算（body 可带 `node_id` 指定节点，不带则全量） |
 | POST | `/jobs/{id}/commit` | 触发分片提交（计算/提交分开，同样可指定节点） |
 | POST | `/jobs/{id}/shards/{slice}/{partition}/pull` | 拉取分片（已持有则幂等去重） |
-| POST | `/jobs/{id}/pull-all` | 尽力拉取全部缺失分片 |
+| POST | `/jobs/{id}/pull-all` | 批量尽力拉取全部缺失分片：每供片节点至多一次请求，逐片回报结果 |
 | POST | `/nodes/{node}/fault` | 模拟节点掉线/恢复 `{"online": false|true}` |
 | GET  | `/jobs/{id}/pending-recompute` | 列出待补算分片（仍缺 + 原节点无法交付） |
 | POST | `/jobs/{id}/recover` | 触发恢复：按原切片在健康节点补算缺失分片并拉回 |
@@ -89,7 +100,8 @@ pytest -q
 | GET  | `/jobs/{id}/partitions/{p}` | 单个分区结果 |
 | GET  | `/jobs/{id}` | 作业总览：各槽位状态、attempt、服务节点 |
 
-Map 节点另有 `/internal/assign|map|commit|invalidate|shards...` 内部接口与
+Map 节点另有 `/internal/assign|map|commit|invalidate|shards...` 内部接口（含
+`POST /internal/shards/batch` 批量取片：同批单项失败不影响其他可读分片）与
 `/fault`、`/health`、`/status` 接口，供协调者调用。
 
 ## 典型恢复流程
@@ -107,6 +119,10 @@ Map 节点另有 `/internal/assign|map|commit|invalidate|shards...` 内部接口
 ## 设计说明
 
 * **网关抽象**：`NodeGateway` 把同进程调用与 HTTP 调用统一成同一接口，协调者逻辑不感知部署形态；HTTP 模式下连接失败自动翻译为 `503 ServiceUnavailable`。
+* **批量取片并发模型**：`/pull-all` 在归并端锁内只做受理快照与请求体构造，
+  随后用线程池对各供片节点并发发起一次批量请求，回包到达即短暂持锁逐片入账。
+  因此某个慢节点阻塞时，其他节点的分片与分区查询计数仍实时可见，值班员也能
+  随时改派仍缺片的切片。
 * **attempt 机制**：每次补算 `attempt + 1`，旧尝试在节点侧与归并端两侧同时作废，杜绝迟到分片污染结果。
 * **线程安全**：所有服务状态由 `RLock` 保护，FastAPI 同步路由在线程池中执行也安全。
 * **内存态**：演练服务不做持久化，重启即重置，符合本地演练定位。

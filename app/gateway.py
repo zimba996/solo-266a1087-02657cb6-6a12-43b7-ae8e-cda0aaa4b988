@@ -14,7 +14,12 @@ import httpx
 
 from .errors import ApiError, NotFound, ServiceUnavailable
 from .mapnode import MapNodeService
-from .models import AssignSliceRequest, ShardEnvelope
+from .models import (
+    AssignSliceRequest,
+    BatchShardRequest,
+    BatchShardResponse,
+    ShardEnvelope,
+)
 
 
 class NodeGateway:
@@ -38,6 +43,12 @@ class NodeGateway:
     def fetch_shard(
         self, node_id: str, job_id: str, slice_id: str, attempt: int, partition: int
     ) -> ShardEnvelope:
+        raise NotImplementedError
+
+    def fetch_shards(
+        self, node_id: str, req: BatchShardRequest
+    ) -> BatchShardResponse:
+        """一次请求向某节点批量取片（每个供片节点每次 pull-all 至多一次）。"""
         raise NotImplementedError
 
     def set_online(self, node_id: str, online: bool) -> dict:
@@ -80,6 +91,11 @@ class InProcessGateway(NodeGateway):
         return self._node(node_id).fetch_shard(
             job_id, slice_id, attempt, partition
         )
+
+    def fetch_shards(
+        self, node_id: str, req: BatchShardRequest
+    ) -> BatchShardResponse:
+        return self._node(node_id).fetch_shards(req)
 
     def set_online(self, node_id: str, online: bool) -> dict:
         return self._node(node_id).set_online(online)
@@ -184,6 +200,22 @@ class HttpGateway(NodeGateway):
             ) from exc
         data = self._handle(resp)
         return ShardEnvelope(**data)
+
+    def fetch_shards(
+        self, node_id: str, req: BatchShardRequest
+    ) -> BatchShardResponse:
+        try:
+            resp = httpx.post(
+                self._url(node_id, "/internal/shards/batch"),
+                json=req.model_dump(),
+                timeout=self.timeout,
+            )
+        except httpx.HTTPError as exc:
+            raise ServiceUnavailable(
+                f"map node '{node_id}' unreachable: {exc}"
+            ) from exc
+        data = self._handle(resp)
+        return BatchShardResponse(**data)
 
     def set_online(self, node_id: str, online: bool) -> dict:
         if online:

@@ -24,6 +24,16 @@ def health():
     return {"service": "coordinator", "status": "ok"}
 
 
+# 镜像 HEALTHCHECK 固定访问根路径 /health；归并端业务路由带 /api/v1 前缀，
+# 这个根级路由在 main.py 里不带前缀注册，保证两个角色的容器探针都可用。
+root_router = APIRouter()
+
+
+@root_router.get("/health")
+def root_health():
+    return {"service": "coordinator", "status": "ok"}
+
+
 # ---------------------------------------------------------------------------
 # 作业
 # ---------------------------------------------------------------------------

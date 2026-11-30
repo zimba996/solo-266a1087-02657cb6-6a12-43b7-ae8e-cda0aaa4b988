@@ -4,6 +4,8 @@ services:
     image: gateway-shuffle-drill:latest
     environment:
       ROLE: coordinator
+      # 慢节点批量取片的 HTTP 超时时间（秒）；超时的缺片保留，可在下次 pull-all 再拉
+      GATEWAY_TIMEOUT: "5"
       MAP_NODES: >-
         mapnode1:http://mapnode1:8000,
         mapnode2:http://mapnode2:8000,
@@ -11,9 +13,12 @@ services:
     ports:
       - "8000:8000"
     depends_on:
-      - mapnode1
-      - mapnode2
-      - mapnode3
+      mapnode1:
+        condition: service_healthy
+      mapnode2:
+        condition: service_healthy
+      mapnode3:
+        condition: service_healthy
 
   mapnode1:
     image: gateway-shuffle-drill:latest
@@ -21,6 +26,11 @@ services:
     environment:
       ROLE: mapnode
       NODE_ID: mapnode1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   mapnode2:
     image: gateway-shuffle-drill:latest
@@ -28,6 +38,11 @@ services:
     environment:
       ROLE: mapnode
       NODE_ID: mapnode2
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   mapnode3:
     image: gateway-shuffle-drill:latest
@@ -35,3 +50,8 @@ services:
     environment:
       ROLE: mapnode
       NODE_ID: mapnode3
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

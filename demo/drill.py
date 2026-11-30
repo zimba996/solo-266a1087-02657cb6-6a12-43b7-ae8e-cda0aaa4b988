@@ -21,10 +21,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Any, Dict
 
 import httpx
+
+# 允许直接以 `python demo/drill.py` 运行：把仓库根目录加入模块搜索路径
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 NUM_PARTITIONS = 3
 JOB_ID = "drill-job"
@@ -157,18 +161,36 @@ def run_drill(api) -> None:
     show(api.call("GET", f"/api/v1/jobs/{JOB_ID}/pending-recompute"))
 
     # 8. 恢复：按原日志切片在其他节点补算
-    banner("8. 触发恢复：其他节点按原日志切片补算缺失分片")
+    banner("8. 触发恢复：其他节点按原日志补算缺失分片（新 attempt）")
     show(api.call("POST", f"/api/v1/jobs/{JOB_ID}/recover", json={}))
 
-    # 9. 重复拉取同一分片 -> 幂等去重
-    banner("9. 同一分片重报只计一次（deduplicated=true）")
+    # 9. 批量拉取：每个供片节点至多一次批量请求，响应沿用逐片格式
+    #    （recover 已立即拉回补算分片，这里主要演示逐片回报与去重语义）
+    banner("9. 批量 pull-all：每节点至多一次请求，逐片报告结果")
+    pull = api.call("POST", f"/api/v1/jobs/{JOB_ID}/pull-all", json={})
+    show(pull)
+    assert len(pull["results"]) == len(slots), "每个槽位恰好一条逐片结果"
+    assert all(r["ok"] for r in pull["results"]), "拉取结果应当全部成功"
+
+    # 再次 pull-all：全部已持有，按去重逐片回报，且不再向节点发取片请求
+    banner("9.1 再次 pull-all：全部 deduplicated=true（缺片已清零）")
+    again = api.call("POST", f"/api/v1/jobs/{JOB_ID}/pull-all", json={})
+    show({
+        "items": len(again["results"]),
+        "all_deduplicated": all(
+            r["detail"]["deduplicated"] for r in again["results"]
+        ),
+    })
+
+    # 10. 重复拉取同一分片 -> 幂等去重
+    banner("10. 同一分片重报只计一次（deduplicated=true）")
     a = next(s for s in slots if s["slice_id"] == "slice-a")
     show(api.call("POST",
                   f"/api/v1/jobs/{JOB_ID}/shards/{a['slice_id']}/"
                   f"{a['partition']}/pull", json={}))
 
-    # 10. 汇总结果
-    banner("10. 按站点汇总（已齐片分区照常返回，全部到齐）")
+    # 11. 汇总结果
+    banner("11. 按站点汇总（已齐片分区照常返回，全部到齐）")
     result = api.call("GET", f"/api/v1/jobs/{JOB_ID}/partitions")
     totals: Dict[str, int] = {}
     for p in result["partitions"]:

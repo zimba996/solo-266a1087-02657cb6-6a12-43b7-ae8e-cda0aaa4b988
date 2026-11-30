@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 
 from .errors import Conflict, Gone, NotFound, ServiceUnavailable
@@ -24,6 +25,9 @@ from .models import (
     SLOT_PUBLISHED,
     SLOT_REASSIGNED,
     AssignSliceRequest,
+    BatchShardRef,
+    BatchShardRequest,
+    BatchShardResponse,
     BulkItem,
     BulkResponse,
     JobCreateRequest,
@@ -286,12 +290,79 @@ class CoordinatorService:
         slot.state = SLOT_PUBLISHED
 
     def pull_all(self, job_id: str) -> BulkResponse:
-        """尽力拉取当前所有缺失分片（节点掉线的会失败并保留为缺失）。"""
+        """尽力批量拉取当前所有缺失分片。
+
+        语义：
+
+        * 只请求受理时仍缺的分片，已发布槽位直接按去重回报，不再向节点发请求；
+        * 按当前供片节点分组，**一次 pull-all 对每个供片节点最多发一次
+          批量取片请求**；
+        * 各节点的批量请求并发执行，网络 I/O 期间不持有归并端锁——某个慢节点
+          还没回包时，其他节点先返回的分片立即入账，分区查询可立刻看到更新后的
+          可用分片计数；
+        * 回包逐片核对当前供片节点与尝试号，两者都匹配的缺片才计入汇总；
+          同批中的旧分片（stale）单项拒收，其他匹配项照常入账；
+        * 节点整体超时/掉线时该组缺片保留为缺失，可在下次 pull-all 再拉；
+        * 响应沿用逐片格式（每个槽位一条 BulkItem），顺序与槽位一致。
+        """
+        with self._lock:
+            job = self._job(job_id)
+            ordered = sorted(job.slots.items())
+            # 受理快照：已发布的直接去重回报；仍缺的按当前供片节点分组
+            already_published: set[Tuple[str, int]] = set()
+            plan: Dict[str, List[Tuple[str, int]]] = {}
+            for (slice_id, partition), slot in ordered:
+                if slot.state == SLOT_PUBLISHED:
+                    already_published.add((slice_id, partition))
+                    continue
+                plan.setdefault(slot.serving_node, []).append(
+                    (slice_id, partition)
+                )
+            # 在锁内完成快照与请求体构造；锁外并发取片，慢节点不阻塞分区查询
+            requests: Dict[str, BatchShardRequest] = {}
+            for node_id, keys in plan.items():
+                refs = []
+                for slice_id, partition in keys:
+                    slot = job.slot(slice_id, partition)
+                    refs.append(
+                        BatchShardRef(
+                            job_id=job_id,
+                            slice_id=slice_id,
+                            attempt=slot.attempt,
+                            partition=partition,
+                        )
+                    )
+                requests[node_id] = BatchShardRequest(refs=refs)
+
+        # 锁外：每个供片节点至多一次批量请求，节点间并发
+        node_replies: Dict[str, BatchShardResponse] = {}
+        node_errors: Dict[str, Exception] = {}
+        if requests:
+            with ThreadPoolExecutor(
+                max_workers=max(1, len(requests))
+            ) as pool:
+                futures = {
+                    pool.submit(
+                        self.gateway.fetch_shards, node_id, req
+                    ): node_id
+                    for node_id, req in requests.items()
+                }
+                for fut in as_completed(futures):
+                    node_id = futures[fut]
+                    try:
+                        # 回包到达即逐片入账（只短暂持锁），不等其他慢节点
+                        reply = fut.result()
+                        node_replies[node_id] = reply
+                        self._accept_batch_reply(job_id, node_id, reply)
+                    except Exception as exc:  # 节点超时/掉线：缺片留给下次
+                        node_errors[node_id] = exc
+
+        # 汇总回报：逐片格式，严格按槽位顺序，每个槽位恰好一条
         with self._lock:
             job = self._job(job_id)
             results: List[BulkItem] = []
-            for (slice_id, partition), slot in sorted(job.slots.items()):
-                if slot.state == SLOT_PUBLISHED:
+            for (slice_id, partition), slot in ordered:
+                if (slice_id, partition) in already_published:
                     results.append(
                         BulkItem(
                             node_id=slot.serving_node, slice_id=slice_id,
@@ -302,27 +373,110 @@ class CoordinatorService:
                         )
                     )
                     continue
-                try:
-                    detail = self.pull_shard(
-                        job_id, slice_id, partition, slot.serving_node
-                    )
+                if slot.state == SLOT_PUBLISHED:
+                    # 本次 pull-all 新入账（或期间被其他请求先拉回）
                     results.append(
                         BulkItem(
                             node_id=slot.serving_node, slice_id=slice_id,
-                            ok=True, detail=detail,
+                            ok=True,
+                            detail={
+                                "partition": partition,
+                                "state": SLOT_PUBLISHED,
+                                "deduplicated": False,
+                                "counts": slot.counts,
+                            },
                         )
                     )
-                except Exception as exc:
+                    continue
+
+                node_id = slot.serving_node
+                if node_id in node_errors:
+                    exc = node_errors[node_id]
                     results.append(
                         BulkItem(
-                            node_id=slot.serving_node, slice_id=slice_id,
-                            ok=False,
+                            node_id=node_id, slice_id=slice_id, ok=False,
                             detail={"partition": partition,
                                     "error": type(exc).__name__,
                                     "message": str(exc)},
                         )
                     )
-            return BulkResponse(job_id=job_id, action="pull_all", results=results)
+                    continue
+
+                reply = node_replies.get(node_id)
+                item = None
+                if reply is not None:
+                    item = next(
+                        (
+                            r
+                            for r in reply.results
+                            if r.ref.slice_id == slice_id
+                            and r.ref.partition == partition
+                        ),
+                        None,
+                    )
+                if item is None:
+                    # 节点回包缺少该坐标：保留缺失，下次 pull-all 再拉
+                    results.append(
+                        BulkItem(
+                            node_id=node_id, slice_id=slice_id, ok=False,
+                            detail={"partition": partition,
+                                    "error": "IncompleteBatchResponse",
+                                    "message": "shard missing from node batch "
+                                    "response; left for next pull"},
+                        )
+                    )
+                elif not item.ok:
+                    # 节点侧单项失败（未提交 409 / 已作废 410 / 未分配 404）
+                    results.append(
+                        BulkItem(
+                            node_id=node_id, slice_id=slice_id, ok=False,
+                            detail={"partition": partition,
+                                    "error": item.error or "ApiError",
+                                    "message": item.message or ""},
+                        )
+                    )
+                else:
+                    # 节点侧可读但归并端核对未过（供片节点/尝试号已变化）
+                    results.append(
+                        BulkItem(
+                            node_id=node_id, slice_id=slice_id, ok=False,
+                            detail={"partition": partition,
+                                    "error": "StaleShard",
+                                    "message": (
+                                        "shard does not match current serving "
+                                        "node/attempt; left for next pull"
+                                    )},
+                        )
+                    )
+            return BulkResponse(job_id=job_id, action="pull_all",
+                                results=results)
+
+    def _accept_batch_reply(
+        self, job_id: str, node_id: str, reply: BatchShardResponse
+    ) -> None:
+        """节点批量回包到达后逐片入账：只短暂持锁，慢节点不阻塞分区查询。"""
+        for item in reply.results:
+            with self._lock:
+                self._accept_batch_item(job_id, node_id, item)
+
+    def _accept_batch_item(self, job_id: str, node_id: str, item) -> None:
+        """逐片核对当前供片节点与尝试号，两者都匹配的缺片才计入汇总。
+
+        同批中的 stale 分片（已被改派/补算换节点或换尝试）单项拒收，
+        不影响其他匹配项照常入账。
+        """
+        ref = item.ref
+        slot = self._job(job_id).slots.get((ref.slice_id, ref.partition))
+        if slot is None or slot.state == SLOT_PUBLISHED:
+            return  # 槽位已入账（可能由其他请求先拉回），保持幂等
+        if not item.ok or item.envelope is None:
+            return  # 节点侧单项失败，保留缺失
+        if node_id != slot.serving_node:
+            return  # 回包节点已不是当前供片节点（改派期间到达），拒收
+        env = item.envelope
+        if env.attempt != slot.attempt:
+            return  # 旧尝试分片，尝试号不匹配，拒收
+        self._ingest(self._job(job_id), slot, env)
 
     # ==================================================================
     # 节点掉线 / 恢复
